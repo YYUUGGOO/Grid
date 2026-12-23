@@ -1,0 +1,7 @@
+.venv/
+.platformio/
+.pio/
+.build/
+__pycache__/
+.DS_Store
+*.hex
