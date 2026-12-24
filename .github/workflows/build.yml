@@ -1,0 +1,103 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag matches firmware VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(awk '/^#ifdef GRID_FIRMWARE/{f=1} f && /const char \* const VERSION/{match($0,/"[^"]*"/); print substr($0,RSTART+1,RLENGTH-2); exit} /^#else/{f=0}' src/OC_strings.cpp)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read VERSION from the GRID_FIRMWARE branch of src/OC_strings.cpp"
+            exit 1
+          fi
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::Tag $TAG does not match firmware VERSION $version"
+            exit 1
+          fi
+          echo "Tag $TAG matches firmware VERSION"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: actions/cache@v6
+        with:
+          path: .platformio
+          key: ${{ runner.os }}-platformio-${{ hashFiles('platformio.ini', 'requirements.txt') }}
+
+      - name: Set up toolchain
+        run: make setup
+
+      - name: Run host tests
+        run: make test
+
+      - name: Build firmware
+        run: make firmware
+
+      - name: Collect HEX
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          shopt -s nullglob
+          hex_files=(.pio/build/grid/*.hex)
+          if [ "${#hex_files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one HEX in .pio/build/grid, found ${#hex_files[@]}"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            label="$TAG"
+          else
+            label="${SHORT_SHA:0:7}"
+          fi
+          mkdir -p dist
+          cp "${hex_files[0]}" "dist/Grid-$label.hex"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: grid-hex
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: grid-hex
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.hex \
+            --verify-tag \
+            --title "Grid $TAG" \
+            --notes "Flash the attached .hex on a Teensy 3.2 with Teensy Loader." \
+            --generate-notes

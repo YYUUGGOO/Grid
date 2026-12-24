@@ -1,10 +1,29 @@
 # Grid
 
-Grid is a four-channel clock and CV firmware for the µO_C, a Teensy 3.2 Ornament & Crime module with a DAC8565. It boots straight into Grid and reuses the module's calibration support. Each of the four outputs runs an independent lane of waveform, pattern and patch settings, all driven by one shared transport. The firmware is part of the Phazerville fork of Ornament & Crime.
+Grid is a four-channel clock and CV firmware for the µO_C, a Teensy 3.2 Ornament & Crime module with a DAC8565. It boots straight into Grid and reuses the module's calibration support. Each of the four outputs runs an independent lane of waveform, pattern and patch settings, all driven by one shared transport. The firmware is part of the Phazerville fork of Ornament & Crime. Grid is inspired by ALM Busy Circuits' [Pamela's PRO Workout](https://busycircuits.com/pages/alm034) and is not affiliated with ALM.
 
-<img src="docs/grid-ui.png" alt="Grid on the µO_C panel" width="280">
+<p align="center">
+  <img src="docs/grid-ui.png" alt="Grid on the µO_C panel" width="280">
+</p>
 
-## Build, test and flash
+## Flash the ready-made HEX
+
+This is for the µO_C with a Teensy 3.2 and DAC8565. It does not apply to Teensy 4.x.
+
+Grid and Phazerville settings share the same app-settings area on real hardware. Saving in Grid replaces Phazerville's global settings, including user scales and output auto-tune data. Back up Phazerville before you save Grid settings on the same board.
+
+1. Download `Grid-vX.Y.Z.hex` from [Releases](https://github.com/YYUUGGOO/Grid/releases/latest).
+2. Install [Teensy Loader](https://www.pjrc.com/teensy/loader.html).
+3. Power the module from your Eurorack supply and connect the Teensy with a micro-USB data cable. A charge-only cable won't work. This assumes the Teensy's USB power trace is cut, as in the O_C build guide. If it isn't, don't connect USB and rack power at the same time.
+4. In Teensy Loader, choose **File > Open HEX File** and select the Grid HEX.
+5. Press the program button on the Teensy, on the back of the module. If the module already runs Grid or Phazerville 1.8.1 or later, you can use **Reflash** in the **Setup / About** app instead: turn the left encoder until it shows, then press it.
+6. Click **Program**, then **Reboot**. With **Auto** turned on, the loader does both as soon as you press the button.
+
+A progress bar appears briefly while the firmware uploads. After the reboot, the display shows the boot menu for about two seconds and then Grid.
+
+Updating a calibrated module keeps its calibration. A newly built module must be calibrated first: hold the left encoder while the boot menu shows `[L] => Calibrate`.
+
+## Build from source
 
 On macOS or Linux, install Python 3.9 or later and GNU Make. The first setup downloads PlatformIO and the Teensy toolchain.
 
@@ -17,7 +36,7 @@ make upload    # flashes the Teensy over USB with the teensy-gui protocol
 
 The HEX is written to `.pio/build/grid/`. The build also writes an audit report to `.build/firmware-health.json`. Use `make firmware` before `make upload`, which runs the same audit before it flashes.
 
-Saved Grid and Phazerville settings share the same app-settings area on real hardware. Saving in Grid also replaces the global settings, including user scales and output auto-tune data. Back up Phazerville before saving Grid settings on the same board.
+GitHub Actions builds the HEX on every push to `main`. Pushing a `v*` tag that matches `VERSION` in `src/OC_strings.cpp` also publishes it as a release.
 
 ### Panel and signal flow
 
@@ -39,7 +58,7 @@ Saved Grid and Phazerville settings share the same app-settings area on real har
 - **Patch** has scale and root for pitch quantization, cross-output/CV operations, and independent CV depth and bias for each assignable parameter. Cross operations read each lane's raw waveform before cross processing, which gives mutual routes a defined result. Pattern CV is read at the lane's next cycle.
 - **Scope** draws the outputs on the module. The left encoder selects all four or a single lane with a 0–5 V scale, and the right encoder sets the window from 25 ms to 5 min. Windows up to 500 ms trigger on a rising edge of the shown lane, or of the lane selected on the overview when all four are shown. They redraw after 1 s without an edge. Longer windows scroll. Every DAC slot is captured, so narrow pulses stay visible. The traces show the values sent to the DAC, not a measurement at the jacks.
 
-Grid covers the main clocked modulation categories from Pamela's PRO Workout. It saves one configuration and uses the µO_C's four outputs and native panel. [ALM feature reference](https://busycircuits.com/pages/alm034)
+Grid covers the main clocked modulation categories found in Pamela's PRO Workout. It saves one configuration and uses the µO_C's four outputs and native panel. [ALM feature reference](https://busycircuits.com/pages/alm034)
 
 ### Timing and hardware verification
 
