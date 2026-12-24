@@ -58,7 +58,7 @@ Grid uses timestamped clock input and a 56-bit phase accumulator. Its PIT schedu
 
 Many minds before this one made the project possible. Attribution is present in the git commit log and within individual files.
 
-This fork is the Phazerville Suite for Ornament & Crime, maintained at [djphazer/O_C-Phazerville](https://github.com/djphazer/O_C-Phazerville). It is a fork of [Benisphere Suite](https://github.com/benirose/O_C-BenisphereSuite), which is a fork of [Hemisphere Suite](https://github.com/Chysn/O_C-HemisphereSuite) by Jason Justian (Chysn). Thanks to Paul Stoffregen (PJRC) for Teensy driver code and support, and to the other contributors credited in the upstream repository.
+This fork is the Phazerville Suite for Ornament & Crime, maintained at [djphazer/O_C-Phazerville](https://github.com/djphazer/O_C-Phazerville). It is a fork of [Benisphere Suite](https://github.com/benirose/O_C-BenisphereSuite), which is a fork of [Hemisphere Suite](https://github.com/Chysn/O_C-HemisphereSuite) by Jason Justian (Chysn) RIP. Thanks to Paul Stoffregen (PJRC) for Teensy driver code and support, and to the other contributors credited in the upstream repository.
 
 ornament**s** & crime**s** was a collaborative firmware project by Patrick Dowling (pld), mxmxmx, and Tim Churches (bennelong.bicyclist), extending the original firmware for the o_C / ASR eurorack module, designed by mxmxmx. See [ornament-and-cri.me](http://ornament-and-cri.me/).
 
