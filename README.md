@@ -14,7 +14,7 @@ Grid and Phazerville settings share the same app-settings area on real hardware.
 
 1. Download `Grid-vX.Y.Z.hex` from [Releases](https://github.com/YYUUGGOO/Grid/releases/latest).
 2. Install [Teensy Loader](https://www.pjrc.com/teensy/loader.html).
-3. Power the module from your Eurorack supply and connect the Teensy with a micro-USB data cable. A charge-only cable won't work. This assumes the Teensy's USB power trace is cut, as in the O_C build guide. If it isn't, don't connect USB and rack power at the same time.
+3. Power the module from your Eurorack supply and connect the Teensy with a micro-USB data cable. A charge-only cable won't work. This assumes the Teensy's USB power trace is cut, as in the O_C build guide. If it isn't, don't connect USB and rack power at the same time. If you want to check, connect the module via USB only first. If it stays off you can connect to rack power and connect via USB again.
 4. In Teensy Loader, choose **File > Open HEX File** and select the Grid HEX.
 5. Press the program button on the Teensy, on the back of the module. If the module already runs Grid or Phazerville 1.8.1 or later, you can use **Reflash** in the **Setup / About** app instead: turn the left encoder until it shows, then press it.
 6. Click **Program**, then **Reboot**. With **Auto** turned on, the loader does both as soon as you press the button.
