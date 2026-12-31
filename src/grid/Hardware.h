@@ -2,6 +2,7 @@
 #define GRID_HARDWARE_H_
 
 #include <Arduino.h>
+#include "grid/Midi.h"
 
 namespace grid {
 
@@ -16,6 +17,7 @@ extern volatile uint32_t clock_edge;
 extern volatile uint32_t worst_cycles;
 extern volatile uint32_t longest_interval;
 extern volatile uint32_t overruns;
+extern MidiQueue midi_queue; // USB poll -> core ISR, defined in Main.cpp
 
 } // namespace grid
 #endif

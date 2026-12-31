@@ -29,11 +29,13 @@
 #ifdef GRID_FIRMWARE
 #include "grid/Engine.h"
 #include "grid/Hardware.h"
+#include "grid/Midi.h"
 #include "OC_config.h"
 static_assert(OC_CORE_TIMER_RATE == grid::kFrameUs, "Grid PIT and engine timing must agree");
 volatile uint32_t grid::worst_cycles = 0;
 volatile uint32_t grid::longest_interval = 0;
 volatile uint32_t grid::overruns = 0;
+grid::MidiQueue grid::midi_queue;
 #endif
 
 #include "OC_core.h"
@@ -68,6 +70,46 @@ void FASTRUN UI_timer_ISR() {
   OC::ui.Poll();
   OC_DEBUG_RESET_CYCLES(OC::ui.ticks(), 2048, OC::DEBUG::UI_cycles);
 }
+
+#if defined(GRID_FIRMWARE) && !defined(UOC_SIMULATOR)
+/*  ------------------- MIDI poll (Grid only) ------------------------   */
+
+// USB MIDI is read here and nowhere else in the Grid build. This timer runs at
+// priority 112, the same as IRQ_USBOTG, so the poll and usb_isr never preempt
+// each other and usb_isr can edit the rx queue without disabling interrupts.
+// Reading from the 25 us core ISR (priority 16) would race usb_isr, and reading
+// from loop() would add milliseconds of jitter.
+IntervalTimer MIDI_poll_timer;
+
+void FASTRUN MIDI_poll_ISR() {
+  const uint32_t now = grid::cycles();
+  for (int i = 0; i < 16; ++i) {
+    // read() also returns 0 for messages it does not pass on, so only stop
+    // once no packet bytes are left.
+    if (!usbMIDI.read()) {
+      // Not passed on: getType() still holds the previous message, so push nothing.
+      if (!usb_midi_available()) break;
+      continue;
+    }
+    grid::MidiEvent event{};
+    event.time = now;
+    switch (usbMIDI.getType()) {
+      case 0xF8: event.type = grid::MidiClock; break;
+      case 0xFA: event.type = grid::MidiStart; break;
+      case 0xFB: event.type = grid::MidiContinue; break;
+      case 0xFC: // Stop
+      case 0xFF: // SystemReset counts as Stop
+        event.type = grid::MidiStop; break;
+      case 0xF2: // Song Position, in sixteenths
+        event.type = grid::MidiPosition;
+        event.position = (usbMIDI.getData1() & 0x7F) | ((usbMIDI.getData2() & 0x7F) << 7);
+        break;
+      default: continue;
+    }
+    grid::midi_queue.push(event); // full: the newest event is dropped
+  }
+}
+#endif
 
 /*  ------------------------ core timer ISR ---------------------------   */
 IntervalTimer CORE_timer;
@@ -238,6 +280,12 @@ void setup() {
 
   if (start_cal)
     OC::start_calibration();
+
+#if defined(GRID_FIRMWARE) && !defined(UOC_SIMULATOR)
+  // Start last, so no event is queued before the Grid app can consume it.
+  MIDI_poll_timer.begin(MIDI_poll_ISR, 250);
+  MIDI_poll_timer.priority(112);
+#endif
 
   SERIAL_PRINTLN("[End of setup()]");
 #endif

@@ -358,6 +358,16 @@ void restore_app_data() {
       data += chunk->length;
       continue;
     }
+#ifdef GRID_FIRMWARE
+    // Grid's image changed size. Pass its current or v0.1.0 chunk through; the
+    // version byte inside selects the decoder.
+    if (app->Restore == Grid_restore && chunk->length > sizeof(AppChunkHeader) &&
+        Grid_acceptsChunk(chunk + 1, chunk->length - sizeof(AppChunkHeader))) {
+      Grid_restore(chunk + 1);
+      data += chunk->length;
+      continue;
+    }
+#endif
     const size_t expected_length = ((app->storageSize() + sizeof(AppChunkHeader) + 1) >> 1) << 1; // round up
     //if (expected_length & 0x1) ++expected_length;
     if (chunk->length != expected_length) {

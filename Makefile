@@ -15,6 +15,8 @@ test:
 	@mkdir -p .build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I src tests/grid_engine.cpp src/grid/Engine.cpp -o .build/grid-engine-test
 	.build/grid-engine-test
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I src tests/grid_presets.cpp src/grid/Presets.cpp src/grid/Engine.cpp -o .build/grid-presets-test
+	.build/grid-presets-test
 
 upload:
 	"$(PIO)" run -e grid -t upload

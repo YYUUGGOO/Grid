@@ -30,6 +30,9 @@ enum Scale : uint8_t { Free, Chromatic, Major, Minor, Pentatonic, MinorPentatoni
 enum Mod : uint8_t { NoMod, LevelMod, WidthMod, PhaseMod, ChanceMod, OffsetMod,
                      ShiftMod, FlexMod, RateMod, EuclidStepsMod, HitsMod, PadMod, SlewMod, RootMod, ModCount };
 
+// Settings.external: where the clock comes from.
+enum Source : uint8_t { Internal, External, Midi };
+
 struct Mapping {
   uint8_t cv = 0;
   int8_t depth = 0;
@@ -69,7 +72,7 @@ struct Lane {
 struct Settings {
   uint16_t tempo = 12000; // hundredths of BPM
   int16_t trim_ppm = 0;
-  uint8_t external = 0;
+  uint8_t external = Internal; // Source. MIDI is always 24 PPQN; ppqn is for External
   uint8_t ppqn = 0;
   uint32_t seed = 0x81d32f65;
   Lane lanes[kLaneCount];
@@ -84,6 +87,9 @@ struct Input {
   bool run_gate;
   bool fill;
   int16_t cv[kLaneCount]; // O_C pitch units, 1536 per volt
+  uint8_t midi = 0;       // MidiType, at most one per tick
+  uint16_t position = 0;  // sixteenths, for MidiPosition
+  uint32_t midi_time = 0; // cycle count of the USB poll that read the event
 };
 
 struct Frame {
@@ -127,7 +133,11 @@ private:
   void reset_phase(const Input& input);
   void set_rate(uint64_t rate);
   void set_lane_rate(int lane);
+  uint8_t clock_ppqn() const;
   void follow(const Input& input);
+  void follow_midi(const Input& input);
+  void midi_transport(uint8_t type, uint16_t position);
+  void set_locked_rate(uint64_t base, int64_t error, uint32_t interval);
   void update_lane(int index, uint32_t elapsed, const Input& input);
   uint32_t ordinal(int lane) const;
   uint16_t render(int lane, uint16_t phase, const Input& input) const;
@@ -148,6 +158,22 @@ private:
   bool running_ = false;
   bool reset_requested_ = false;
   bool previous_fill_ = false;
+
+  // MIDI clock. Times are kept relative to last_edge_ so the 32-bit cycle
+  // counter can wrap freely.
+  int64_t midi_period_ = 0;   // Q8 cycles per clock
+  int64_t midi_filtered_ = 0; // Q8: filtered time of the last clock minus last_edge_
+  uint16_t midi_position_ = 0;
+  uint8_t midi_wait_ = 0;     // clocks to skip after Continue with a position
+  uint8_t midi_count_ = 0;    // clocks since (re)lock, selects the gains
+  uint8_t midi_pulses_ = 1;   // clocks sharing the last timestamp, before a period is known
+  bool midi_known_ = false;   // a period has been measured since the source changed
+  bool midi_armed_ = false;   // the next clock is the downbeat
+  bool midi_resume_ = false;  // Continue without a position: run, do not reset
+  bool midi_started_ = false;
+  bool midi_position_known_ = false;
+  bool midi_outlier_ = false;
+  bool resuming_ = false;     // this tick must not restart the lanes
 };
 
 } // namespace grid

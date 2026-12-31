@@ -3,11 +3,13 @@
 
 #include <Arduino.h>
 #include "grid/Engine.h"
+#include "grid/Presets.h"
 #include "grid/Hardware.h"
 #include "grid/Scope.h"
 #include "OC_ADC.h"
 #include "OC_DAC.h"
 #include "OC_apps.h"
+#include "OC_config.h"
 #include "OC_digital_inputs.h"
 #include "OC_ui.h"
 #include "src/drivers/display.h"
@@ -29,6 +31,10 @@ using namespace grid;
 Engine engine;
 Settings controls;
 Settings snapshots[2];
+// Snapshot generations. The newest snapshot is snapshots[published & 1]. Each
+// publish bumps the generation, so several publishes before the ISR runs (boot
+// publishes the defaults, then the restore publishes the saved setup) still apply
+// the newest one. A toggle would cancel out and leave the engine on the defaults.
 volatile uint8_t published = 0;
 uint8_t applied = 0;
 volatile uint8_t commands = 0;
@@ -40,6 +46,9 @@ int page = 0;
 uint8_t mod_parameter = LevelMod;
 bool saved = false;
 volatile bool active = false;
+// Set on resume. The core ISR, the only MIDI consumer, drops what queued while
+// another app ran, so stale clocks do not replay.
+volatile bool midi_discard = false;
 bool save_requested = false;
 Scope scope;
 volatile bool scoping = false;
@@ -49,10 +58,23 @@ constexpr int kScopePage = 5;
 constexpr uint8_t kToggle = 1, kReset = 2, kStop = 4;
 constexpr uint32_t kRunning = 1u << 16;
 constexpr uint32_t kLocked = 1u << 17;
+// Presets page (6), opened by holding Up. Only the main thread touches the store.
+constexpr int kPresetPage = 6;
+constexpr int kActionLoad = 0, kActionSave = 1, kActionRename = 2, kActionClear = 3;
+constexpr const char* preset_actions[] = {"Load", "Save", "Rename", "Clear"};
+constexpr uint32_t kFullNoticeMs = 1500;
+PresetStore presets;
+int preset_slot = 0;
+int preset_action = kActionLoad;
+bool preset_sure = false;     // second press needed for Save over a used slot, Clear
+bool preset_renaming = false;
+int preset_cursor = 0;
+char preset_name[kNameLength + 1] = {};
+uint32_t preset_full_until = 0;
 
 struct Parameter { const char* label; int low; int high; };
 constexpr Parameter global[] = {
-  {"BPM", 1000, 30000}, {"Source", 0, 1}, {"Clock PPQN", 0, 5},
+  {"BPM", 1000, 30000}, {"Source", 0, Midi}, {"Clock PPQN", 0, 5},
   {"Trim ppm", -500, 500}, {"Seed", 1, 0x7fffffff}, {"ISR max us", 0, 0},
   {"Slot max us", 0, 0}, {"Overruns", 0, 0},
 };
@@ -88,13 +110,14 @@ constexpr const char* mod_names[] = {
 };
 constexpr const char* notes[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
 constexpr const char* sources[] = {"Out A","Out B","Out C","Out D","CV 1","CV 2","CV 3","CV 4"};
+constexpr const char* clock_sources[] = {"INT", "EXT", "MIDI"};
 
 void publish() {
-  const uint8_t inactive = 1 - published;
-  snapshots[inactive] = controls;
-  Engine::sanitize(snapshots[inactive]);
+  const uint8_t next = published + 1;
+  snapshots[next & 1] = controls;
+  Engine::sanitize(snapshots[next & 1]);
   asm volatile("dmb" ::: "memory");
-  published = inactive;
+  published = next;
 }
 
 void request(uint8_t command) {
@@ -114,6 +137,8 @@ void configure_scope() {
 void open_page(int next) {
   page = next;
   row = 0;
+  preset_sure = false;
+  preset_renaming = false;
   // The interrupt only spends time on capture while the page is open.
   scoping = false;
   if (page == kScopePage) {
@@ -216,8 +241,8 @@ void print_value(int index) {
   const int v = value(index);
   if (page == 1) {
     if (index == 0) { tempo_text(v); return; }
-    if (index == 1) { graphics.print(v ? "EXT" : "INT"); return; }
-    if (index == 2) { graphics.print(ppqn_values[v]); return; }
+    if (index == 1) { graphics.print(clock_sources[v]); return; }
+    if (index == 2) { graphics.print(controls.external == Midi ? 24 : ppqn_values[v]); return; }
   }
   if (page == 2) {
     if (index == 0) { graphics.print(ratio_names[v]); return; }
@@ -284,6 +309,152 @@ void draw_scope(bool running) {
   draw_trace(scope_view - 1, first, 13, 50);
 }
 
+void preset_changed() {
+  // The EEPROM write waits for a stopped transport, like the Hold Down save.
+  saved = false;
+  save_requested = true;
+}
+
+void preset_load(int slot) {
+  Settings next;
+  if (!presets.load(slot, next)) return;
+  // Trim calibrates this module's oscillator, not the song, so it survives a load.
+  next.trim_ppm = controls.trim_ppm;
+  controls = next;
+  saved = false;
+  publish();
+}
+
+void preset_save(int slot) {
+  char name[kNameLength + 1];
+  if (presets.used(slot)) {
+    presets.name(slot, name); // overwriting keeps the name
+  } else {
+    memcpy(name, "SLOT ", 5);
+    name[5] = char('1' + slot);
+    name[6] = 0;
+  }
+  if (presets.save(slot, name, controls)) preset_changed();
+  else preset_full_until = millis() + kFullNoticeMs;
+}
+
+void preset_rename_begin(int slot) {
+  presets.name(slot, preset_name);
+  for (int i = strlen(preset_name); i < kNameLength; ++i) preset_name[i] = ' ';
+  preset_name[kNameLength] = 0;
+  preset_cursor = 0;
+  preset_renaming = true;
+}
+
+void preset_rename_turn(int delta) {
+  int code = 0;
+  for (int i = 0; i < int(kNameCodes); ++i)
+    if (kNameChars[i] == preset_name[preset_cursor]) code = i;
+  const int count = int(kNameCodes);
+  code = ((code + delta) % count + count) % count;
+  preset_name[preset_cursor] = kNameChars[code];
+}
+
+void preset_press() {
+  if (preset_renaming) {
+    presets.rename(preset_slot, preset_name);
+    preset_renaming = false;
+    preset_changed();
+    return;
+  }
+  const bool used = presets.used(preset_slot);
+  const int action = used ? preset_action : kActionSave; // an empty slot only offers Save
+  // Overwriting and clearing need a second press.
+  const bool confirm = action == kActionClear || (action == kActionSave && used);
+  if (confirm && !preset_sure) {
+    preset_sure = true;
+    return;
+  }
+  preset_sure = false;
+  switch (action) {
+    case kActionLoad: preset_load(preset_slot); break;
+    case kActionSave:
+      preset_save(preset_slot);
+      preset_action = kActionLoad;
+      break;
+    case kActionRename: preset_rename_begin(preset_slot); break;
+    default:
+      presets.erase(preset_slot);
+      preset_changed();
+      preset_action = kActionLoad;
+      break;
+  }
+}
+
+void preset_turn(const UI::Event& event) {
+  preset_sure = false; // any turn cancels a pending overwrite or clear
+  if (preset_renaming) {
+    if (event.control == OC::CONTROL_ENCODER_L)
+      preset_cursor = constrain(preset_cursor + event.value, 0, kNameLength - 1);
+    else
+      preset_rename_turn(event.value);
+  } else if (event.control == OC::CONTROL_ENCODER_L) {
+    const int slot = constrain(preset_slot + event.value, 0, kSlotCount - 1);
+    if (slot != preset_slot) {
+      preset_slot = slot;
+      preset_action = kActionLoad;
+    }
+  } else if (presets.used(preset_slot)) {
+    preset_action = constrain(preset_action + event.value, kActionLoad, kActionClear);
+  }
+}
+
+void draw_presets() {
+  graphics.print("Presets");
+  graphics.setPrintPos(46, 1);
+  graphics.print(presets.percent_used());
+  graphics.print("%");
+  if (millis() < preset_full_until) {
+    graphics.setPrintPos(90, 1);
+    graphics.print("Full");
+  } else if (save_requested) {
+    graphics.setPrintPos(74, 1);
+    graphics.print("Stop/save");
+  } else if (saved) {
+    graphics.setPrintPos(90, 1);
+    graphics.print("Saved");
+  }
+  graphics.drawLine(1, 11, 126, 11);
+  const int first = constrain(preset_slot - 2, 0, kSlotCount - 5);
+  for (int i = first; i < first + 5; ++i) {
+    const int y = 14 + (i - first) * 10;
+    const bool selected = i == preset_slot;
+    char name[kNameLength + 1];
+    presets.name(i, name);
+    graphics.setPrintPos(3, y);
+    graphics.print(i + 1);
+    graphics.setPrintPos(14, y);
+    if (selected && preset_renaming) {
+      // The row stays plain so the cursor cell is the only inverted part.
+      graphics.print(preset_name);
+      graphics.invertRect(14 + preset_cursor * 6, y - 1, 6, 9);
+      continue;
+    }
+    graphics.print(name[0] ? name : "--");
+    if (selected) {
+      graphics.setPrintPos(76, y);
+      graphics.print(preset_sure ? "Sure?" : preset_actions[presets.used(i) ? preset_action : kActionSave]);
+      graphics.invertRect(1, y - 1, 125, 9);
+    }
+  }
+}
+
+// Values start at x=76. Seed and Overruns can run to ten digits, which would be
+// cut off at the right edge, so those rows are right-aligned instead.
+int value_x(int index) {
+  if (page == 1 && (index == 4 || index == 7)) {
+    int digits = 1;
+    for (uint32_t v = static_cast<uint32_t>(value(index)); v >= 10; v /= 10) ++digits;
+    return 128 - 6 * digits;
+  }
+  return 76;
+}
+
 void menu() {
   const uint32_t state = readback;
   graphics.setPrintPos(1, 1);
@@ -291,12 +462,16 @@ void menu() {
     draw_scope(state & kRunning);
     return;
   }
+  if (page == kPresetPage) {
+    draw_presets();
+    return;
+  }
   if (!page) {
     graphics.print("GRID");
     graphics.setPrintPos(39, 1);
     tempo_text(static_cast<uint16_t>(state));
     graphics.setPrintPos(89, 1);
-    if (controls.external) graphics.print(state & kLocked ? "LOCK" : "EXT");
+    if (controls.external) graphics.print(state & kLocked ? "LOCK" : controls.external == Midi ? "MIDI" : "EXT");
     else graphics.print(state & kRunning ? "RUN" : "STOP");
     graphics.drawLine(1, 11, 126, 11);
     for (int i = 0; i < kLaneCount; ++i) {
@@ -334,7 +509,7 @@ void menu() {
     const int y = 14 + (i - first) * 10;
     graphics.setPrintPos(3, y);
     graphics.print(params[i].label);
-    graphics.setPrintPos(76, y);
+    graphics.setPrintPos(value_x(i), y);
     print_value(i);
     if (i == row) graphics.invertRect(1, y - 1, 125, 9);
   }
@@ -342,30 +517,48 @@ void menu() {
 } // namespace GridApp
 
 void Grid_init() { GridApp::publish(); }
-constexpr size_t Grid_storageSize() { return 1 + sizeof(grid::Settings); }
+// The image is the largest that fits the app data area. Grid and the Setup app
+// take 4 header bytes each, and the total is 2-byte aligned, so 10 bytes are
+// spare; OC_apps.cpp asserts the final total.
+static_assert(grid::kPresetImageSize == EEPROM_APPDATA_BINARY_SIZE - 10,
+              "Grid image must fill the app data area");
+constexpr size_t Grid_storageSize() { return grid::kPresetImageSize; }
+// v0.1.0 wrote 273 bytes, padded to the 2-byte chunk alignment.
+constexpr size_t kGridLegacyPayload = 274;
+
+// Restore gets only the payload, so the caller passes the chunk's payload length
+// and this checks it against the version byte.
+bool Grid_acceptsChunk(const void* payload, size_t length) {
+  if (!length) return false;
+  const uint8_t version = static_cast<const uint8_t*>(payload)[0];
+  if (version == grid::kPresetVersion) return length == Grid_storageSize();
+  if (version == grid::kLegacyVersion) return length == kGridLegacyPayload;
+  return false;
+}
+
 size_t Grid_save(void* destination) {
-  auto* bytes = static_cast<uint8_t*>(destination);
-  bytes[0] = 2;
-  memcpy(bytes + 1, &GridApp::controls, sizeof(grid::Settings));
+  using namespace GridApp;
+  presets.set_live(controls);
+  memcpy(destination, presets.image(), Grid_storageSize());
   return Grid_storageSize();
 }
+
 size_t Grid_restore(const void* source) {
-  const auto* bytes = static_cast<const uint8_t*>(source);
   using namespace GridApp;
-  if (bytes[0] == 2) {
-    Settings candidate;
-    memcpy(&candidate, bytes + 1, sizeof candidate);
-    bool valid = candidate.tempo >= 1000 && candidate.tempo <= 30000 && candidate.ppqn < kPpqnCount;
-    for (const auto& lane : candidate.lanes) {
-      valid &= lane.ratio < kRatioCount && lane.shape < ShapeCount && lane.flex < FlexCount &&
-               lane.cross < CrossCount && lane.source < 8 && lane.scale < ScaleCount &&
-               lane.root < 12;
-    }
-    if (valid) {
-      Engine::sanitize(candidate);
-      controls = candidate;
-      publish();
-    }
+  const auto* bytes = static_cast<const uint8_t*>(source);
+  if (bytes[0] == grid::kPresetVersion) {
+    presets.load_image(bytes);
+  } else if (bytes[0] == grid::kLegacyVersion) {
+    Settings legacy;
+    presets.clear();
+    if (import_legacy(bytes + 1, legacy)) presets.set_live(legacy);
+  } else {
+    return Grid_storageSize();
+  }
+  Settings live;
+  if (presets.live(live)) {
+    controls = live;
+    publish();
   }
   return Grid_storageSize();
 }
@@ -375,8 +568,12 @@ void Grid_handleAppEvent(OC::AppEvent event) {
   if (event == OC::APP_EVENT_SUSPEND) {
     request(kStop);
     active = false;
+    OC::ui._preemptScreensaver(false);
   } else if (event == OC::APP_EVENT_RESUME) {
     active = true;
+    midi_discard = true;
+    // Long Up opens Presets, so it must not start the screensaver.
+    OC::ui._preemptScreensaver(true);
   }
 }
 
@@ -403,6 +600,12 @@ void Grid_handleButtonEvent(const UI::Event& event) {
     open_page(kScopePage);
     return;
   }
+  if (event.IsLongPress() && event.control == CONTROL_BUTTON_UP) {
+    // Releasing a long press is LONG_RELEASE, which never reaches the Up case below,
+    // so it does not toggle the transport.
+    open_page(kPresetPage);
+    return;
+  }
   if (!event.IsRelease()) return;
   switch (event.control) {
     case CONTROL_BUTTON_UP:
@@ -410,10 +613,12 @@ void Grid_handleButtonEvent(const UI::Event& event) {
       break;
     case CONTROL_BUTTON_DOWN: request(kReset); break;
     case CONTROL_BUTTON_L:
-      open_page(page ? 0 : 1);
+      if (page == kPresetPage && preset_renaming) preset_renaming = false;
+      else open_page(page ? 0 : 1);
       break;
     case CONTROL_BUTTON_R:
-      open_page(page < 2 || page == kScopePage ? 2 : page + 1);
+      if (page == kPresetPage) preset_press();
+      else open_page(page < 2 || page >= kScopePage ? 2 : page + 1);
       break;
     default: break;
   }
@@ -427,8 +632,13 @@ void Grid_handleEncoderEvent(const UI::Event& event) {
     } else {
       controls.lanes[selected_lane].ratio = constrain(
           controls.lanes[selected_lane].ratio + event.value, 0, kRatioCount - 1);
+      saved = false;
       publish();
     }
+    return;
+  }
+  if (page == kPresetPage) {
+    preset_turn(event);
     return;
   }
   if (page == kScopePage) {
@@ -458,7 +668,7 @@ void FASTRUN Grid_isr() {
   using namespace OC;
   if (applied != published) {
     applied = published;
-    engine.apply_validated(snapshots[applied]);
+    engine.apply_validated(snapshots[applied & 1]);
   }
   const uint8_t control = commands;
   if (control) {
@@ -467,7 +677,7 @@ void FASTRUN Grid_isr() {
     else if (control & kToggle) engine.toggle();
     if (control & kReset) engine.reset();
   }
-  const Input input = {
+  Input input = {
     cycles(), clock_edge, bool(DigitalInputs::clocked<DIGITAL_INPUT_1>()),
     bool(DigitalInputs::clocked<DIGITAL_INPUT_2>()),
     active && DigitalInputs::read_immediate(DIGITAL_INPUT_3),
@@ -477,6 +687,18 @@ void FASTRUN Grid_isr() {
      static_cast<int16_t>(OC::ADC::pitch_value(ADC_CHANNEL_3)),
      static_cast<int16_t>(OC::ADC::pitch_value(ADC_CHANNEL_4))}
   };
+  // One event per slot. Events are dropped unless MIDI is the clock source,
+  // so nothing stale replays after a change of source.
+  if (midi_discard) {
+    midi_discard = false;
+    midi_queue.discard();
+  }
+  MidiEvent midi{};
+  if (midi_queue.pop(midi) && snapshots[applied & 1].external == Midi) {
+    input.midi = midi.type;
+    input.position = midi.position;
+    input.midi_time = midi.time;
+  }
 #ifdef UOC_SIMULATOR
   Frame frame;
   sim_grid_tick(&engine, &input, &frame);

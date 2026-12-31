@@ -50,26 +50,49 @@ GitHub Actions builds the HEX on every push to `main`. Pushing a `v*` tag that m
 | Left encoder | Select lane on the overview or navigate fields in an editor. Press for Clock or overview. |
 | Right encoder | Change rate on the overview or edit the selected field. Press to cycle Wave, Pattern, Patch, and Scope. |
 | Hold Left encoder | Open Scope from any page. Press Left to return to the overview. |
+| Hold Up | Open Presets. Press Left to return to the overview. |
 | Hold Down | Request a settings save. Stop the transport and release TR3 to let it write. |
 
-- **Clock** sets 10–300 BPM (hold the left encoder while turning the right for 0.01 BPM steps), ±500 ppm internal oscillator trim, internal/external source, and external resolution at 1, 2, 4, 8, 12, or 24 PPQN. The edit screen also shows maximum ISR time, maximum slot interval, and overruns on hardware.
+- **Clock** sets 10–300 BPM (hold the left encoder while turning the right for 0.01 BPM steps), ±500 ppm internal oscillator trim, internal, external or USB MIDI source, and external resolution at 1, 2, 4, 8, 12, or 24 PPQN. The edit screen also shows maximum ISR time, maximum slot interval, and overruns on hardware.
 - **Wave** sets rates from /16384 to ×192 including fractional rates, pulse and smooth pulse, triangle, sine, ramps, exponential and logarithmic curves, envelopes, trapezoid, stepped/gliding random, ratchets, and sampled CV. Each lane has controls for width, phase, level, offset, slew, inversion, mute, and one-shot operation.
 - **Pattern** has probability, Euclidean hits, rotation, padding, random fill, repeatable random loops, loop rests and shift, and timing effects. Swing moves the offbeat within a pair while landing the next pair on the grid. The other timing effects vary the rate over the pattern.
 - **Patch** has scale and root for pitch quantization, cross-output/CV operations, and independent CV depth and bias for each assignable parameter. Cross operations read each lane's raw waveform before cross processing, which gives mutual routes a defined result. Pattern CV is read at the lane's next cycle.
 - **Scope** draws the outputs on the module. The left encoder selects all four or a single lane with a 0–5 V scale, and the right encoder sets the window from 25 ms to 5 min. Windows up to 500 ms trigger on a rising edge of the shown lane, or of the lane selected on the overview when all four are shown. They redraw after 1 s without an edge. Longer windows scroll. Every DAC slot is captured, so narrow pulses stay visible. The traces show the values sent to the DAC, not a measurement at the jacks.
 
-Grid covers the main clocked modulation categories found in Pamela's PRO Workout. It saves one configuration and uses the µO_C's four outputs and native panel. [ALM feature reference](https://busycircuits.com/pages/alm034)
+Grid covers the main clocked modulation categories found in Pamela's PRO Workout. It has eight preset slots and uses the µO_C's four outputs and native panel. [ALM feature reference](https://busycircuits.com/pages/alm034)
+
+### Presets
+
+Hold Up to open the eight preset slots. A preset stores the whole setup, including tempo and clock source, but keeps the module's own clock trim when you load it.
+
+- The left encoder picks a slot. The right encoder picks Load, Save, Rename or Clear, and pressing it runs the action. Saving over a preset and Clear ask "Sure?" first; press again to go ahead.
+- To rename, move with the left encoder, change the character with the right, and press right to keep the name or left to cancel.
+- Presets load while the clock is running. New, renamed and cleared presets are written to the module once the transport is stopped and TR3 is low. Until then the page shows "Stop/save", and turning the module off loses the change. Writing also stores the current setup, which Grid starts with next time.
+- The percentage shows how much of the preset memory is used. Eight typical setups fit. Very complex ones take more room, so as few as three fit if every setting is changed.
+
+Settings saved with v0.1.0 are kept. Going back to v0.1.0 starts it with default settings.
+
+### USB MIDI clock
+
+Connect the module's Teensy to a computer over USB and set **Source** on the Clock page to **MIDI**. Then send MIDI clock and transport to it from your DAW.
+
+- Grid follows Start, Stop, Continue and song position. If a song resumes mid-beat, Grid comes in on the next quarter note.
+- Devices that send clock without Start also work: press Up to run.
+- MIDI clock is always 24 PPQN. The header shows MIDI while waiting and LOCK when it follows the clock.
+- USB delivers clocks unevenly, about 1 ms apart. Grid evens this out, so it takes a few beats to settle after a tempo change. If the clock stops without a Stop message, the outputs stop after half a second.
+
+The USB power note in the flashing steps applies here too.
 
 ### Timing and hardware verification
 
 Grid uses timestamped clock input and a 56-bit phase accumulator. Its PIT schedules 25 µs DAC slots. It stages the next output values, issues a simultaneous DAC update at the start of the next slot, and sends a short OLED chunk when the slot has enough time left. A busy patch gets one chunk every 32 slots regardless, which can delay the following DAC update by part of a chunk. On external clock, period filtering and bounded phase correction keep the phase moving forward. Loss of clock stops the outputs. [DAC8565 simultaneous update](https://www.ti.com/lit/ds/symlink/dac8565.pdf)
 
-`make test` checks phase across cycle-counter rollover, internal division and multiplication, external lock and dropout, ppm trim, and swung downbeats. The DAC pipeline adds one slot between rendering and output on hardware. Before relying on it as the rack master, measure OUT A–D on a scope with the display active and all four lanes changing. Compare a long series of straight clock intervals to a known reference, measure A-to-D edge skew and peak-to-peak jitter, and check the Clock page for overruns. The host tests describe the scheduler only. Physical oscillator accuracy, SPI completion time, and analog edge timing require the module.
+`make test` checks phase across cycle-counter rollover, internal division and multiplication, external and MIDI lock and dropout, ppm trim, and swung downbeats. It also checks preset storage. The DAC pipeline adds one slot between rendering and output on hardware. Before relying on it as the rack master, measure OUT A–D on a scope with the display active and all four lanes changing. Compare a long series of straight clock intervals to a known reference, measure A-to-D edge skew and peak-to-peak jitter, and check the Clock page for overruns. The host tests describe the scheduler only. Physical oscillator accuracy, SPI completion time, and analog edge timing require the module.
 
 ## Layout
 
 - `src/` is the firmware source used by the Grid build. `src/grid/` holds the clock and modulation engine.
-- `tests/grid_engine.cpp` is the host test for the engine.
+- `tests/` holds the host tests for the engine and preset storage.
 - `scripts/` holds the PlatformIO hooks that name the image and audit it before upload.
 - `platformio.ini` defines the single `grid` environment.
 

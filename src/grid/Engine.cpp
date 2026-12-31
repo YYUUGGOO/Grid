@@ -7,6 +7,7 @@
 #define GRID_RAM
 #endif
 #include "Engine.h"
+#include "Midi.h"
 #include <initializer_list>
 
 namespace grid {
@@ -47,6 +48,24 @@ uint32_t mix_seed(uint32_t value) {
   value ^= value >> 15;
   value *= 0x846ca68b;
   return value ^ (value >> 16);
+}
+
+// MIDI always runs at 24 PPQN. Limits are 330 and 9 BPM, a small margin past 10-300.
+constexpr uint8_t kMidiPpqn = 24;
+constexpr int64_t kMidiMinClock = (int64_t{kCpuHz} * 5 / 2) / 330;
+constexpr int64_t kMidiMaxClock = (int64_t{kCpuHz} * 5 / 2) / 9;
+// A stalled USB host can hold clocks for a while and then deliver them together,
+// so MIDI waits at least this long before it counts a dropout.
+constexpr uint32_t kMidiDropout = kCpuHz / 2;
+
+int64_t clamp64(int64_t value, int64_t lo, int64_t hi) {
+  return value < lo ? lo : value > hi ? hi : value;
+}
+
+int64_t phase_error(uint64_t ideal, uint64_t measured) {
+  int64_t error = (ideal - measured) & kPhaseMask;
+  if (error > static_cast<int64_t>(kCycle / 2)) error -= static_cast<int64_t>(kCycle);
+  return error;
 }
 
 uint16_t cv_value(int16_t pitch) {
@@ -99,6 +118,7 @@ void Engine::sanitize(Settings& settings) {
   settings.tempo = clamp(settings.tempo, kMinTempo, kMaxTempo);
   settings.trim_ppm = clamp(settings.trim_ppm, -500, 500);
   settings.ppqn = clamp(settings.ppqn, 0, kPpqnCount - 1);
+  settings.external = clamp(settings.external, Internal, Midi);
   for (int i = 0; i < kLaneCount; ++i) {
     Lane& lane = settings.lanes[i];
     lane.ratio = clamp(lane.ratio, 0, kRatioCount - 1);
@@ -134,14 +154,21 @@ void Engine::apply(const Settings& settings) {
 }
 
 void Engine::apply_validated(const Settings& settings) {
-  const bool reconfigure_clock = settings_.external != settings.external ||
-                                 settings_.ppqn != settings.ppqn;
+  // ppqn only sets the clock grid for External. MIDI is fixed at 24 PPQN, and
+  // Internal ignores it, so a ppqn change there must not disturb the clock.
+  const bool source_changed = settings_.external != settings.external;
+  const bool ppqn_changed = settings.external == External && settings_.ppqn != settings.ppqn;
+  const bool reconfigure_clock = source_changed || ppqn_changed;
   const bool tempo_changed = settings_.tempo != settings.tempo ||
                              settings_.trim_ppm != settings.trim_ppm;
   if (reconfigure_clock) {
     seen_edge_ = locked_ = false;
     interval_ = 0;
     reset_requested_ = true;
+    midi_known_ = midi_armed_ = midi_resume_ = midi_started_ = false;
+    midi_position_known_ = false;
+    midi_wait_ = 0;
+    midi_pulses_ = 1;
   }
   for (int i = 0; i < kLaneCount; ++i) {
     voices_[i].pattern_cycle = UINT32_MAX;
@@ -184,9 +211,20 @@ void Engine::reset_phase(const Input& input) {
   }
 }
 
+uint8_t Engine::clock_ppqn() const {
+  return settings_.external == Midi ? kMidiPpqn : ppqn_values[settings_.ppqn];
+}
+
+void Engine::set_locked_rate(uint64_t base, int64_t error, uint32_t interval) {
+  // Correct gradually. Rephasing by jumping would duplicate or drop events.
+  const int64_t correction = error / (int64_t{interval} * 4);
+  const auto limit = static_cast<int64_t>(base / 8);
+  set_rate(base + (correction < -limit ? -limit : correction > limit ? limit : correction));
+}
+
 void Engine::follow(const Input& input) {
-  if (!settings_.external || !input.clocked) return;
-  const uint8_t ppqn = ppqn_values[settings_.ppqn];
+  if (settings_.external != External || !input.clocked) return;
+  const uint8_t ppqn = clock_ppqn();
   const uint32_t delta = input.clock_edge - last_edge_;
   const uint32_t fastest = (kCpuHz / 5) / ppqn; // 300 BPM
   const uint32_t slowest = (kCpuHz * 6) / ppqn; // 10 BPM
@@ -201,12 +239,7 @@ void Engine::follow(const Input& input) {
     const uint64_t measured = (master_phase_ -
                                uint64_t{age < kFrameCycles * 2 ? age : 0} * master_rate_) & kPhaseMask;
     const uint64_t ideal = (kCycle * pulse_) / ppqn;
-    int64_t error = (ideal - measured) & kPhaseMask;
-    if (error > static_cast<int64_t>(kCycle / 2)) error -= static_cast<int64_t>(kCycle);
-    // Correct gradually. Rephasing by jumping would duplicate or drop events.
-    const int64_t correction = error / (int64_t{interval_} * 4);
-    const auto limit = static_cast<int64_t>(base / 8);
-    set_rate(base + (correction < -limit ? -limit : correction > limit ? limit : correction));
+    set_locked_rate(base, phase_error(ideal, measured), interval_);
     locked_ = true;
   } else {
     pulse_ = 0;
@@ -216,6 +249,134 @@ void Engine::follow(const Input& input) {
   }
   last_edge_ = input.clock_edge;
   seen_edge_ = true;
+}
+
+void Engine::midi_transport(uint8_t type, uint16_t position) {
+  switch (type) {
+    case MidiStart:
+      midi_started_ = midi_armed_ = true;
+      midi_wait_ = 0;
+      midi_resume_ = midi_position_known_ = false;
+      break;
+    case MidiContinue:
+      if (midi_position_known_) {
+        // The song resumes mid-bar. Skip to the next quarter, then start there.
+        midi_wait_ = static_cast<uint8_t>((4 - midi_position_ % 4) % 4 * 6);
+        midi_started_ = midi_armed_ = true;
+      } else if (!midi_started_) {
+        midi_started_ = midi_armed_ = true;
+      } else {
+        midi_resume_ = true;
+      }
+      midi_position_known_ = false;
+      break;
+    case MidiPosition:
+      midi_position_ = position;
+      midi_position_known_ = true;
+      break;
+    case MidiStop:
+      panel_run_ = false;
+      midi_armed_ = midi_resume_ = midi_position_known_ = false;
+      midi_wait_ = 0;
+      break;
+    default: break;
+  }
+}
+
+// Each clock is timed by a USB poll, so arrivals carry about 1.3 ms of noise.
+// An alpha-beta filter estimates the period and the filtered time of each
+// clock. The phase correction aims at that estimate, not the raw arrival.
+void Engine::follow_midi(const Input& input) {
+  const uint32_t t = input.midi_time;
+  bool downbeat = false;
+  if (midi_wait_) {
+    --midi_wait_;
+  } else if (midi_armed_) {
+    midi_armed_ = false;
+    downbeat = true;
+    panel_run_ = true;
+  } else if (midi_resume_) {
+    midi_resume_ = false;
+    resuming_ = panel_run_ = true;
+  }
+  // The first clock after a dropout restarts the bar at pulse 0. The lanes
+  // restart on their own because running_ was false during the dropout.
+  const bool relock = !seen_edge_;
+  if (downbeat) reset_requested_ = true;
+  pulse_ = downbeat || relock ? 0 : static_cast<uint8_t>((pulse_ + 1) % kMidiPpqn);
+
+  if (relock) {
+    seen_edge_ = true;
+    locked_ = midi_known_;
+    last_edge_ = t;
+    midi_pulses_ = 1;
+    midi_filtered_ = 0;
+    midi_count_ = 0;
+    midi_outlier_ = false;
+  } else if (!midi_known_) {
+    // Measure the first period from raw spacing. Clocks that share a
+    // timestamp are a bunch: they cover several pulses, so the spacing is
+    // divided by that count.
+    const uint32_t delta = t - last_edge_;
+    if (delta == 0) {
+      if (midi_pulses_ < 255) ++midi_pulses_;
+    } else {
+      const uint32_t period = delta / midi_pulses_;
+      if (period >= kMidiMinClock && period <= kMidiMaxClock) {
+        midi_period_ = int64_t{delta} << 8;
+        midi_period_ /= midi_pulses_;
+        midi_filtered_ = 0;
+        midi_known_ = locked_ = true;
+      }
+      midi_pulses_ = 1;
+      last_edge_ = t;
+    }
+  } else {
+    const int64_t period = midi_period_;
+    const int64_t dq = int64_t{static_cast<uint32_t>(t - last_edge_)} << 8;
+    const int64_t predicted = midi_filtered_ + period;
+    const int64_t err = dq - predicted;
+    const int64_t magnitude = err < 0 ? -err : err;
+    last_edge_ = t;
+    if (dq < period / 2) {
+      // A bunch shares one poll. Keep the schedule, take no correction.
+      midi_filtered_ = -err;
+      midi_outlier_ = false;
+    } else if (magnitude > period && !midi_outlier_) {
+      // Much too late. A stalled host returns its clocks in a bunch, whose first
+      // clock arrives late, so keep the schedule and let the next clock decide.
+      midi_filtered_ = -err;
+      midi_outlier_ = true;
+    } else if (magnitude > period / 4 && midi_outlier_) {
+      // Late again: the tempo really changed. Reseed from the raw spacing.
+      midi_period_ = clamp64(dq, kMidiMinClock << 8, kMidiMaxClock << 8);
+      midi_filtered_ = 0;
+      midi_count_ = 0;
+      midi_outlier_ = false;
+    } else {
+      midi_outlier_ = magnitude > period / 4;
+      if (midi_outlier_) midi_count_ = 0;
+      const bool fast = midi_count_ < 24;
+      midi_period_ = clamp64(period + err / (fast ? 64 : 1024),
+                             kMidiMinClock << 8, kMidiMaxClock << 8);
+      midi_filtered_ = -err + err / (fast ? 4 : 16);
+      if (midi_count_ < 255) ++midi_count_;
+    }
+  }
+  if (!midi_known_) return;
+
+  interval_ = static_cast<uint32_t>(midi_period_ >> 8);
+  const uint64_t base = kCycle / ((static_cast<uint64_t>(midi_period_) * kMidiPpqn) >> 8);
+  int64_t error = 0;
+  if (!downbeat && !relock) {
+    // Age is signed: the filtered time may be slightly in the future, and the
+    // whole age is compensated.
+    const int64_t age = int64_t{static_cast<int32_t>(input.now - t)} - (midi_filtered_ >> 8);
+    const uint64_t measured = (master_phase_ - static_cast<uint64_t>(age) * master_rate_) & kPhaseMask;
+    const uint64_t ideal = (kCycle * pulse_) / kMidiPpqn;
+    error = phase_error(ideal, measured);
+  }
+  set_locked_rate(base, error, interval_);
 }
 
 uint32_t Engine::ordinal(int lane) const {
@@ -362,22 +523,30 @@ GRID_RAM Frame Engine::tick(const Input& input) {
   master_phase_ += master_rate_ * elapsed;
   beats_ += master_phase_ >> 56;
   master_phase_ &= kPhaseMask;
-  follow(input);
-  const uint32_t timeout = interval_ ? interval_ * 3
-      : (kCpuHz * 7) / ppqn_values[settings_.ppqn];
+  if (settings_.external == Midi) {
+    if (input.midi == MidiClock) follow_midi(input);
+    else midi_transport(input.midi, input.position);
+  } else {
+    follow(input);
+  }
+  uint32_t timeout = interval_ ? interval_ * 3
+      : (kCpuHz * 7) / clock_ppqn();
+  if (settings_.external == Midi && timeout < kMidiDropout) timeout = kMidiDropout;
   if (seen_edge_ && input.now - last_edge_ > timeout) seen_edge_ = locked_ = false;
   const bool running = (panel_run_ || input.run_gate) && (!settings_.external || seen_edge_);
-  const bool restart = running && (!running_ || reset_requested_ || input.reset);
+  // Continue resumes the lanes where they stopped. Only a real start resets them.
+  const bool restart = running && ((!running_ && !resuming_) || reset_requested_ || input.reset);
   if (restart || input.reset) reset_phase(input);
   running_ = running;
   reset_requested_ = false;
+  resuming_ = false;
 
   Frame result{};
   result.beat = beats_ & 3;
   result.running = running_;
   result.locked = locked_;
   result.tempo = locked_ ? (uint64_t{kCpuHz} * 6000) /
-      (uint64_t{interval_} * ppqn_values[settings_.ppqn]) : settings_.tempo;
+      (uint64_t{interval_} * clock_ppqn()) : settings_.tempo;
   for (int i = 0; i < kLaneCount; ++i) {
     if (running_) update_lane(i, restart ? 0 : elapsed, input);
   }
