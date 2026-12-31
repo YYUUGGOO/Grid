@@ -2,12 +2,13 @@
 
 ## Planned
 
-- [ ] Try USB MIDI clock and presets on a real module, and check "ISR max us" and "Overruns" on the Clock page while MIDI is locked.
+- [ ] Note "ISR max us" and "Overruns" from the Clock page while MIDI is locked.
 
 ## Done
 
 - [x] USB MIDI clock sync, with Start, Stop, Continue and song position.
 - [x] Eight named preset slots.
+- [x] Try the new firmware on a real module.
 
 ## Ideas
 
