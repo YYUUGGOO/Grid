@@ -5,7 +5,7 @@ namespace OC {
   namespace Strings {
 
 #ifdef GRID_FIRMWARE
-  const char * const VERSION = "v0.1.0";
+  const char * const VERSION = "v0.2.0";
 #else
   const char * const VERSION =
 #include "OC_version.h"
